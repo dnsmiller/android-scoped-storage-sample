@@ -11,11 +11,11 @@ import org.koin.core.component.get
 import org.koin.dsl.module
 
 val filePickerModule = module {
-    single<FilePickerGateway> { FilePickerGatewayImpl(androidContext()) }
+    single<FilePickerGateway> { FilePickerGatewayImpl(androidContext().contentResolver) }
 }
 
 fun ComponentFactory.createFilePickerComponent(
     componentContext: ComponentContext
 ): FilePickerComponent {
-    return RealFilePickerComponent(componentContext, get(), get(), get(), get())
+    return RealFilePickerComponent(componentContext, get(), get(), get())
 }

@@ -1,0 +1,42 @@
+name: Android CI
+
+on:
+  push:
+    branches: [master, develop]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, unit tests, Lint and detekt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-37.1" "build-tools;36.0.0" "platform-tools"
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Build APKs, run JVM tests and check Lint and detekt
+        run: |
+          ./gradlew --continue --stacktrace \
+            :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest \
+            :app:testDebugUnitTest :app:lintDebug detekt

@@ -1,30 +1,35 @@
 package com.sample.scoped_storage.modules.media_store.data
 
-import android.app.Activity
 import android.app.RecoverableSecurityException
-import android.content.ContentUris
+import android.content.ContentResolver
 import android.content.ContentValues
-import android.content.Context
-import android.content.IntentSender
+import android.database.Cursor
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import androidx.activity.result.IntentSenderRequest
-import com.sample.scoped_storage.core.utils.*
+import android.provider.MediaStore.Files.FileColumns
+import com.sample.scoped_storage.core.utils.TypeFilter
+import com.sample.scoped_storage.core.utils.getNullableLongFromColumn
+import com.sample.scoped_storage.core.utils.getNullableStringFromColumn
+import com.sample.scoped_storage.core.utils.longOrNull
+import com.sample.scoped_storage.core.utils.stringOrNull
+import com.sample.scoped_storage.core.utils.writeWithRollback
 import com.sample.scoped_storage.modules.media_store.domain.DetailedMediaFile
 import com.sample.scoped_storage.modules.media_store.domain.MediaFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+private const val JPEG_QUALITY = 100
 
 /**
  * Interaction with media files is performed through the content resolver
  */
 class MediaStoreGatewayImpl(
-    private val context: Context,
-    private val activityProvider: ActivityProvider
+    private val resolver: ContentResolver
 ) : MediaStoreGateway {
 
     /**
@@ -34,15 +39,12 @@ class MediaStoreGatewayImpl(
     override suspend fun loadMediaFiles(
         filter: TypeFilter
     ): List<MediaFile> = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val files = mutableListOf<MediaFile>()
-
         val projection = arrayOf( // To save resources, we select only the required fields
-            MediaStore.Files.FileColumns._ID,
-            MediaStore.Files.FileColumns.DISPLAY_NAME,
-            MediaStore.Files.FileColumns.MIME_TYPE,
-            MediaStore.Files.FileColumns.SIZE,
-            MediaStore.Files.FileColumns.DATE_ADDED
+            FileColumns._ID,
+            FileColumns.DISPLAY_NAME,
+            FileColumns.MIME_TYPE,
+            FileColumns.SIZE,
+            FileColumns.DATE_ADDED
         )
 
         val uriContent = when (filter) {
@@ -52,250 +54,161 @@ class MediaStoreGatewayImpl(
             TypeFilter.Audio -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         }
 
-        resolver.query(
-            uriContent,
-            projection,
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            val idColumnIndex = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-            val nameColumnIndex = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
-            val typeColumnIndex = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
-            val sizeColumnIndex = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.SIZE)
-            val dateColumnIndex = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
-
-            while (cursor.moveToNext()) {
-
-                val id = cursor.getLong(idColumnIndex)
-                val name = cursor.getString(nameColumnIndex)
-                val type = cursor.getString(typeColumnIndex)?.split(File.separator)?.first()
-                val sizeKb = cursor.getLong(sizeColumnIndex) / 1024
-                val date = cursor.getLong(dateColumnIndex) * 1000
-
-                if (name == null || type == null) {
-                    // Ignore broken files
-                    continue
-                }
-
-                val uriColumn = when (type) {
-                    "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                    "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                    else -> null
-                }
-
-                val uri = uriColumn?.let {
-                    ContentUris.withAppendedId(it, id)
-                }
-
-                files += MediaFile(
-                    uri = uri,
-                    name = name,
-                    type = type,
-                    sizeKb = sizeKb,
-                    date = date
-                )
-            }
-        }
-        return@withContext files.reversed()
-    }
-
-    /**
-     * Write image in media storage
-     * The file will be saved in the pictures directory
-     */
-    override suspend fun writeImage(fileName: String, bitmap: Bitmap) = withContext(Dispatchers.IO) {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName + "." + FileTypes.TYPE_PHOTO)
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-        }
-
-        var uri: Uri? = null
-
-        runCatching {
-            with(context.contentResolver) {
-                insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)?.also {
-                    uri = it
-                    openOutputStream(it)?.use { stream ->
-                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 100, stream)) {
-                            throw IOException("Failed to save bitmap!")
-                        }
-                    } ?: throw IOException("Failed to create new MediaStore record!")
-
-                    values.put(MediaStore.MediaColumns.SIZE, bitmap.byteCount)
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }
-
-                    update(it, values, null, null)
-                }
-            }
-        }.getOrElse {
-            uri?.let { orphanUri ->
-                context.contentResolver.delete(orphanUri, null, null)
-            }
-            throw it
-        }
-
-        return@withContext
-    }
-
-    /**
-     * Open media file by uri
-     * @return detailed MediaFile model with additional fields
-     */
-    override suspend fun openMediaFile(uri: Uri): DetailedMediaFile? = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        var resultImage: DetailedMediaFile? = null
-
-        val pathColumn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Files.FileColumns.RELATIVE_PATH
+        val selection = if (filter == TypeFilter.All) {
+            "${FileColumns.MEDIA_TYPE} IN (${FileColumns.MEDIA_TYPE_IMAGE}, " +
+                    "${FileColumns.MEDIA_TYPE_VIDEO}, ${FileColumns.MEDIA_TYPE_AUDIO})"
         } else {
-            MediaStore.Files.FileColumns.DATA
+            null
         }
 
-        resolver.query(
-            uri,
-            null, // All fields
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            cursor.moveToFirst()
+        val sortOrder =
+            "${MediaStore.MediaColumns.DATE_ADDED} DESC, ${MediaStore.MediaColumns._ID} DESC"
 
-            val name = cursor.getStringFromColumn(MediaStore.Files.FileColumns.DISPLAY_NAME)
-            val title = cursor.getNullableStringFromColumn(MediaStore.Files.FileColumns.TITLE)
-            val path = cursor.getNullableStringFromColumn(pathColumn)
-            val mimeType = cursor.getStringFromColumn(MediaStore.Files.FileColumns.MIME_TYPE)
-            val sizeKb = cursor.getIntFromColumn(MediaStore.Files.FileColumns.SIZE) / 1024
-            val dateAdded = cursor.getNullableLongFromColumn(MediaStore.Files.FileColumns.DATE_ADDED)?.let {
-                it * 1000
+        val result = resolver.query(uriContent, projection, selection, null, sortOrder)
+            ?: throw IOException("MediaStore query failed")
+
+        result.use { cursor ->
+            val files = ArrayList<MediaFile>(cursor.count)
+            val rows = MediaRows(cursor)
+            while (cursor.moveToNext()) {
+                ensureActive()
+                rows.read()?.let(files::add)
+            }
+            files
+        }
+    }
+
+    override suspend fun writeImage(fileName: String, bitmap: Bitmap) =
+        withContext(Dispatchers.IO) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "$fileName.jpg")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
             }
 
-            // Image / Video fields
-            val height: String?
-            val width: String?
-            val dateTaken: Long?
-            val description: String?
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Could not create image")
 
-            if (mimeType.startsWith(FileTypes.MIME_TYPE_IMAGE_ALL) || mimeType.startsWith(FileTypes.MIME_TYPE_VIDEO_ALL)) {
-                height = cursor.getNullableStringFromColumn(MediaStore.Files.FileColumns.HEIGHT)
-                width = cursor.getNullableStringFromColumn(MediaStore.Files.FileColumns.WIDTH)
-                dateTaken = cursor.getNullableLongFromColumn(MediaStore.Images.ImageColumns.DATE_TAKEN)
-                description = cursor.getNullableStringFromColumn(MediaStore.Images.ImageColumns.DESCRIPTION)
-            } else {
-                height = null
-                width = null
-                dateTaken = null
-                description = null
+            writeWithRollback(
+                rollback = {
+                    if (resolver.delete(
+                            uri,
+                            null,
+                            null
+                        ) != 1
+                    ) throw IOException("Could not remove incomplete image")
+                }
+            ) {
+                val output =
+                    resolver.openOutputStream(uri) ?: throw IOException("Could not open image")
+                output.use {
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it)) {
+                        throw IOException("Could not encode JPEG")
+                    }
+                }
+                ensureActive()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val publish =
+                        ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    if (resolver.update(uri, publish, null, null) != 1) {
+                        throw IOException("Could not publish image")
+                    }
+                }
             }
+        }
 
-            // Video / Audio fields
-            val duration = if (mimeType.startsWith(FileTypes.MIME_TYPE_VIDEO_ALL) || mimeType.startsWith(FileTypes.MIME_TYPE_AUDIO_ALL)) {
-                cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Video.VideoColumns.DURATION))
-            } else {
-                null
-            }
-
-            resultImage = DetailedMediaFile(
+    override suspend fun openMediaFile(uri: Uri): DetailedMediaFile? = withContext(Dispatchers.IO) {
+        val pathColumn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            FileColumns.RELATIVE_PATH
+        } else {
+            FileColumns.DATA
+        }
+        resolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) return@withContext null
+            val name = cursor.getNullableStringFromColumn(FileColumns.DISPLAY_NAME)
+                ?: return@withContext null
+            val mimeType = cursor.getNullableStringFromColumn(
+                FileColumns.MIME_TYPE
+            ) ?: return@withContext null
+            DetailedMediaFile(
                 uri = uri,
                 name = name,
-                title = title,
-                path = path,
+                title = cursor.getNullableStringFromColumn(FileColumns.TITLE),
+                path = cursor.getNullableStringFromColumn(pathColumn),
                 mimeType = mimeType,
-                sizeKb = sizeKb,
-                dateAdded = dateAdded,
-                dateTaken = dateTaken,
-                description = description,
-                height = height,
-                width = width,
-                duration = if (duration != null) {
-                    duration.toLong() / 1000
-                } else {
-                    null
-                }
+                sizeBytes = cursor.getNullableLongFromColumn(FileColumns.SIZE)?.takeIf { it >= 0 },
+                dateAdded = cursor.getNullableLongFromColumn(FileColumns.DATE_ADDED)
+                    ?.let(TimeUnit.SECONDS::toMillis),
+                dateTaken = cursor.getNullableLongFromColumn(MediaStore.Images.ImageColumns.DATE_TAKEN),
+                description = cursor.getNullableStringFromColumn(MediaStore.Images.ImageColumns.DESCRIPTION),
+                height = cursor.getNullableStringFromColumn(FileColumns.HEIGHT),
+                width = cursor.getNullableStringFromColumn(FileColumns.WIDTH),
+                duration = cursor.getNullableLongFromColumn(MediaStore.Video.VideoColumns.DURATION)
+                    ?.let(TimeUnit.MILLISECONDS::toSeconds)
             )
         }
-        return@withContext resultImage
     }
 
-    /**
-     * Remove file from media storage
-     * It will be removed from disk as well
-     * On Android 10 and above, removing files that other apps own is restricted,
-     * you need to ask for permission to delete a file
-     * onFileRemoved - operation result
-     */
-    override suspend fun removeMediaFile(uri: Uri, onFileRemoved: (MediaStoreGateway.FileRemoveResult) -> Unit) =
+    override suspend fun removeMediaFile(uri: Uri, allowConfirmation: Boolean): DeleteResult =
         withContext(Dispatchers.IO) {
-            val resolver = context.contentResolver
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    resolver.delete(uri, null, null)
-                    onFileRemoved(MediaStoreGateway.FileRemoveResult.Completed)
-                } catch (e: SecurityException) {
-                    when {
-                        // API 30 createWriteRequest from MediaStore
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
-                            val uris = if (MediaStoreGateway.API_30_MULTIPLY_WRITE_PERMISSIONS_ENABLED) {
-                                loadMediaFiles().map { it.uri }
-                            } else {
-                                listOf(uri)
-                            }
-                            val request = IntentSenderRequest.Builder(MediaStore.createWriteRequest(resolver, uris).intentSender).build()
-                            try {
-                                activityProvider.getActivity().getIntentSenderResult(request) { result ->
-                                    when (result.resultCode) {
-                                        Activity.RESULT_OK -> {
-                                            resolver.delete(uri, null, null)
-                                            onFileRemoved(MediaStoreGateway.FileRemoveResult.Completed)
-                                        }
-                                        Activity.RESULT_CANCELED -> {
-                                            onFileRemoved(MediaStoreGateway.FileRemoveResult.PermissionDenied)
-                                        }
-                                    }
-                                }
-                            } catch (e: IntentSender.SendIntentException) {
-                                onFileRemoved(MediaStoreGateway.FileRemoveResult.Error)
-                            }
-                        }
-
-                        // API 29 createWriteRequest from RecoverableSecurityException
-                        Build.VERSION.SDK_INT == Build.VERSION_CODES.Q -> {
-                            val intentSender = (e as? RecoverableSecurityException)?.userAction?.actionIntent?.intentSender
-                            intentSender?.let {
-                                try {
-                                    val request = IntentSenderRequest.Builder(it).build()
-                                    activityProvider.getActivity().getIntentSenderResult(request) { result ->
-                                        when (result.resultCode) {
-                                            Activity.RESULT_OK -> {
-                                                resolver.delete(uri, null, null)
-                                                onFileRemoved(MediaStoreGateway.FileRemoveResult.Completed)
-                                            }
-                                            Activity.RESULT_CANCELED -> {
-                                                onFileRemoved(MediaStoreGateway.FileRemoveResult.PermissionDenied)
-                                            }
-                                        }
-                                    }
-                                } catch (e: IntentSender.SendIntentException) {
-                                    // Nothing
-                                }
-                            }
-                        }
-                        else -> {
-                            onFileRemoved(MediaStoreGateway.FileRemoveResult.Error)
-                        }
+            try {
+                if (resolver.delete(
+                        uri,
+                        null,
+                        null
+                    ) > 0
+                ) DeleteResult.Deleted else DeleteResult.NotFound
+            } catch (error: SecurityException) {
+                if (!allowConfirmation) throw error
+                when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                        // The system performs the deletion itself on approval.
+                        val request = MediaStore.createDeleteRequest(resolver, listOf(uri))
+                        DeleteResult.NeedsConfirmation(
+                            request.intentSender,
+                            retryAfterApproval = false
+                        )
                     }
+
+                    Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && error is RecoverableSecurityException ->
+                        DeleteResult.NeedsConfirmation(
+                            error.userAction.actionIntent.intentSender,
+                            retryAfterApproval = true
+                        )
+
+                    else -> throw error
                 }
-            } else {
-                resolver.delete(uri, null, null)
-                onFileRemoved(MediaStoreGateway.FileRemoveResult.Completed)
             }
-            return@withContext
         }
+}
+
+private class MediaRows(private val cursor: Cursor) {
+    private val idColumn = cursor.getColumnIndex(FileColumns._ID)
+    private val nameColumn = cursor.getColumnIndex(FileColumns.DISPLAY_NAME)
+    private val typeColumn = cursor.getColumnIndex(FileColumns.MIME_TYPE)
+    private val sizeColumn = cursor.getColumnIndex(FileColumns.SIZE)
+    private val dateColumn = cursor.getColumnIndex(FileColumns.DATE_ADDED)
+
+    fun read(): MediaFile? {
+        val id = cursor.longOrNull(idColumn)
+        val name = cursor.stringOrNull(nameColumn)
+        val type = cursor.stringOrNull(typeColumn)?.substringBefore('/').orEmpty()
+        val collection = when (type) {
+            TypeFilter.Images.mediaType -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            TypeFilter.Videos.mediaType -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            TypeFilter.Audio.mediaType -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            else -> null
+        }
+        if (id == null || name == null || collection == null) return null
+        return MediaFile(
+            id = id,
+            collection = collection,
+            name = name,
+            type = type,
+            sizeBytes = cursor.longOrNull(sizeColumn)?.takeIf { it >= 0 },
+            date = cursor.longOrNull(dateColumn)?.let(TimeUnit.SECONDS::toMillis)
+        )
+    }
 }

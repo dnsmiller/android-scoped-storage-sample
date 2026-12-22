@@ -1,140 +1,76 @@
 package com.sample.scoped_storage.modules.file_picker.data
 
-import android.content.Context
+import android.content.ContentResolver
+import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
-import com.sample.scoped_storage.core.utils.getIntFromColumn
-import com.sample.scoped_storage.core.utils.getLongFromColumn
-import com.sample.scoped_storage.core.utils.getStringFromColumn
+import android.provider.DocumentsContract.Document
+import android.provider.OpenableColumns
+import com.sample.scoped_storage.core.utils.getNullableLongFromColumn
+import com.sample.scoped_storage.core.utils.getNullableStringFromColumn
 import com.sample.scoped_storage.modules.file_picker.domain.DocumentFile
+import com.sample.scoped_storage.modules.file_picker.domain.PickedMedia
+import com.sample.scoped_storage.modules.file_picker.domain.hasFlag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.FileNotFoundException
 
-/**
- * File picker only returns document uri,
- * To get the fields of a file you have to use content resolver
- */
-class FilePickerGatewayImpl(private val context: Context) : FilePickerGateway {
+class FilePickerGatewayImpl(private val resolver: ContentResolver) : FilePickerGateway {
 
-    private val resolver = context.contentResolver
-
-    /**
-     * Open document file by uri
-     * @return DocumentFile
-     */
     override suspend fun openDocument(uri: Uri): DocumentFile? = withContext(Dispatchers.IO) {
-        var resultImage: DocumentFile? = null
-
-        val projection = arrayOf( // Document columns
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_FLAGS,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE,
-            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-            DocumentsContract.Document.COLUMN_ICON,
-            DocumentsContract.Document.COLUMN_SUMMARY
-        )
-
-        resolver.query(
-            uri,
-            projection,
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            cursor.moveToFirst()
-
-            val name = cursor.getStringFromColumn(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val id = cursor.getStringFromColumn(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val flags = cursor.getIntFromColumn(DocumentsContract.Document.COLUMN_FLAGS)
-            val mimeType = cursor.getStringFromColumn(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val sizeKb = cursor.getLongFromColumn(DocumentsContract.Document.COLUMN_SIZE) / 1024
-            val dateModified = cursor.getLongFromColumn(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-            val icon = cursor.getIntFromColumn(DocumentsContract.Document.COLUMN_ICON)
-            val summary = cursor.getStringFromColumn(DocumentsContract.Document.COLUMN_SUMMARY)
-
-            resultImage = DocumentFile(
+        // Use the provider's default projection. Optional document fields vary by provider.
+        queryFirst(uri, null) {
+            DocumentFile(
                 uri = uri,
-                name = name,
-                id = id,
-                flags = flags,
-                mimeType = mimeType,
-                sizeKb = sizeKb,
-                dateModified = dateModified,
-                icon = icon,
-                summary = summary
+                name = getNullableStringFromColumn(Document.COLUMN_DISPLAY_NAME),
+                id = getNullableStringFromColumn(Document.COLUMN_DOCUMENT_ID),
+                flags = getNullableLongFromColumn(Document.COLUMN_FLAGS)?.toInt(),
+                mimeType = getNullableStringFromColumn(Document.COLUMN_MIME_TYPE)
+                    ?: resolver.getType(uri),
+                sizeBytes = getNullableLongFromColumn(Document.COLUMN_SIZE)?.takeIf { it >= 0 },
+                dateModified = getNullableLongFromColumn(Document.COLUMN_LAST_MODIFIED),
+                icon = getNullableLongFromColumn(Document.COLUMN_ICON)?.toInt(),
+                summary = getNullableStringFromColumn(Document.COLUMN_SUMMARY)
             )
         }
-        return@withContext resultImage
     }
 
-    override suspend fun openDocuments(uris: List<Uri>): List<DocumentFile> {
-        val result = mutableListOf<DocumentFile>()
-
-        uris.forEach {
-            openDocument(it)?.let { file ->
-                result.add(file)
-            }
-        }
-        return result
-    }
-
-    /**
-     * Rename document file by uri
-     * @return operation result
-     */
-    override suspend fun renameDocument(uri: Uri, documentName: String): Boolean = withContext(Dispatchers.IO) {
-        val isSupportsRename = validateDocumentFlag(uri, DocumentsContract.Document.FLAG_SUPPORTS_RENAME)
-
-        if (isSupportsRename) {
-            try {
-                DocumentsContract.renameDocument(resolver, uri, documentName)
-                return@withContext true
-            } catch (e: FileNotFoundException) {
-                // We can get FileNotFoundException while getting a new uri,
-                // in this case if the old file no longer available then it was renamed successfully
-                val file = androidx.documentfile.provider.DocumentFile.fromSingleUri(context, uri)
-                return@withContext file?.exists() == false
-            }
-        } else {
-            return@withContext false
+    override suspend fun openPickedMedia(uri: Uri): PickedMedia? = withContext(Dispatchers.IO) {
+        queryFirst(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)) {
+            PickedMedia(
+                uri = uri,
+                name = getNullableStringFromColumn(OpenableColumns.DISPLAY_NAME),
+                mimeType = resolver.getType(uri),
+                sizeBytes = getNullableLongFromColumn(OpenableColumns.SIZE)?.takeIf { it >= 0 }
+            )
         }
     }
 
-    /**
-     * Remove document file by uri
-     * @return operation result
-     */
+    override suspend fun renameDocument(uri: Uri, documentName: String): Uri? =
+        withContext(Dispatchers.IO) {
+            if (!supports(uri, Document.FLAG_SUPPORTS_RENAME)) {
+                return@withContext null
+            }
+            DocumentsContract.renameDocument(resolver, uri, documentName)
+        }
+
     override suspend fun removeDocument(uri: Uri): Boolean = withContext(Dispatchers.IO) {
-        val isSupportsDelete = validateDocumentFlag(uri, DocumentsContract.Document.FLAG_SUPPORTS_DELETE)
-
-        if (isSupportsDelete) {
-            try {
-                DocumentsContract.deleteDocument(resolver, uri)
-                return@withContext true
-            } catch (e: FileNotFoundException) {
-                return@withContext false
-            }
-        } else {
-            return@withContext false
-        }
+        supports(uri, Document.FLAG_SUPPORTS_DELETE) && DocumentsContract.deleteDocument(
+            resolver,
+            uri
+        )
     }
 
-    private fun validateDocumentFlag(uri: Uri, flag: Int): Boolean {
-        val resolver = context.contentResolver
-        resolver.query(
-            uri,
-            arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            cursor.moveToFirst()
-            val flags = cursor.getInt(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_FLAGS))
-            return flags and flag == flag
+    private fun supports(uri: Uri, flag: Int): Boolean =
+        queryFirst(uri, arrayOf(Document.COLUMN_FLAGS)) {
+            getNullableLongFromColumn(Document.COLUMN_FLAGS)?.toInt()
+        }.hasFlag(flag)
+
+    private inline fun <T> queryFirst(
+        uri: Uri,
+        projection: Array<String>?,
+        read: Cursor.() -> T
+    ): T? =
+        resolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.read() else null
         }
-        return false
-    }
 }

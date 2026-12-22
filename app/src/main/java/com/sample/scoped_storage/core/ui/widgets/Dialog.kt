@@ -1,92 +1,65 @@
 package com.sample.scoped_storage.core.ui.widgets
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.material.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogProperties
 import com.sample.scoped_storage.R
 
-open class DialogData(
-    val titleRes: Int,
-    val messageRes: Int? = null,
-    val onAcceptClick: (() -> Unit)? = null,
-    val onCancelClick: (() -> Unit)? = null
-)
-
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun Dialog(
-    data: DialogData
-) {
+fun Dialog(data: DialogData) {
+    val edit = data as? EditTextDialogData
+    var value by remember(data) {
+        mutableStateOf(edit?.initText.orEmpty())
+    }
+
+    val colors = MaterialTheme.colorScheme
+
     AlertDialog(
-        onDismissRequest = data.onCancelClick ?: data.onAcceptClick ?: { },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-        title = null,
-        modifier = Modifier.padding(horizontal = 32.dp),
+        onDismissRequest = { data.onCancelClick?.invoke() },
+        title = { Text(stringResource(data.titleRes)) },
         text = {
-            Column(
-                modifier = Modifier.wrapContentWidth()
-            ) {
-                Text(
-                    text = stringResource(id = data.titleRes),
-                    color = MaterialTheme.colors.onBackground,
-                    style = TextStyle(
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 18.sp,
-                        letterSpacing = 0.15.sp
-                    ),
-                    modifier = Modifier.padding(vertical = 16.dp)
-                )
-
-                data.messageRes?.let { messageRes ->
-                    Text(
-                        text = stringResource(id = messageRes)
-                    )
-                }
-
-                if (data is EditTextDialogData) {
-                    var value by remember { mutableStateOf(data.initText) }
-
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                data.messageRes?.let { Text(stringResource(it)) }
+                if (edit != null) {
                     OutlinedTextField(
                         value = value,
                         onValueChange = {
                             value = it
-                            data.onTextChanged(it)
-                        }
+                            edit.onTextChanged(it)
+                        },
+                        singleLine = true,
+                        label = { Text(stringResource(R.string.file_picker_file_name)) }
                     )
                 }
             }
         },
-        buttons = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
+        dismissButton = {
+            TextButton(onClick = { data.onCancelClick?.invoke() }) {
+                Text(stringResource(R.string.cancel))
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { data.onAcceptClick?.invoke() },
+                enabled = edit == null || value.isNotBlank(),
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = if (edit == null) colors.error else colors.primary
+                )
             ) {
-                Spacer(modifier = Modifier.weight(1f))
-
-                data.onCancelClick?.let { onClick ->
-                    TextButton(
-                        onClick = onClick
-                    ) {
-                        Text(text = stringResource(id = R.string.cancel))
-                    }
-                }
-
-                data.onAcceptClick?.let { onClick ->
-                    TextButton(
-                        onClick = onClick
-                    ) {
-                        Text(text = stringResource(id = R.string.ok))
-                    }
-                }
+                Text(stringResource(if (edit == null) R.string.delete else R.string.rename))
             }
         }
     )

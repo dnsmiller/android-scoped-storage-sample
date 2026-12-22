@@ -8,7 +8,7 @@ data class DetailedMediaFile(
     val title: String?,
     val path: String?,
     val mimeType: String?,
-    val sizeKb: Int,
+    val sizeBytes: Long?,
     val dateAdded: Long?,
     val dateTaken: Long?,
     val description: String?,

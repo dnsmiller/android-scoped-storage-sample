@@ -1,10 +1,19 @@
 # Build files and folders
 .gradle/
+.kotlin/
 build/
+*.apk
+*.aab
+__pycache__/
 
-# Properties
+# Local configuration and signing material
 local.properties
+key.properties
+keystore.properties
+*.jks
+*.keystore
 
-# Idea
+# IDE and OS files
 .idea/
 **/*.iml
+.DS_Store

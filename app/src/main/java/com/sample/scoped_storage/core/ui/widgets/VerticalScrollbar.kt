@@ -3,7 +3,7 @@ package com.sample.scoped_storage.core.ui.widgets
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.material.MaterialTheme
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 fun Modifier.verticalScrollbar(
     state: LazyListState,
     width: Dp = 8.dp,
-    color: Color = MaterialTheme.colors.onPrimary
+    color: Color = MaterialTheme.colorScheme.outline
 ): Modifier = composed {
     val targetAlpha = if (state.isScrollInProgress) 1f else 0f
     val duration = if (state.isScrollInProgress) 150 else 500

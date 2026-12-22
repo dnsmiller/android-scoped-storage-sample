@@ -1,0 +1,6 @@
+naming:
+  FunctionNaming:
+    ignoreAnnotated: ['Composable']
+  PackageNaming:
+    # Keep existing package segments such as scoped_storage and media_store.
+    packagePattern: '[a-z][a-z0-9]*([._][a-z][a-z0-9]*)*'

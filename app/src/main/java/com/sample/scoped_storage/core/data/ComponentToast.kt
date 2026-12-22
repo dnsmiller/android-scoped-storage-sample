@@ -1,8 +1,7 @@
 package com.sample.scoped_storage.core.data
 
-interface ComponentToast {
+import androidx.annotation.StringRes
 
-    fun show(string: String, isLong: Boolean = false)
-
-    fun show(resource: Int, isLong: Boolean = false)
+fun interface ComponentToast {
+    fun show(@StringRes resource: Int)
 }
